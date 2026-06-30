@@ -127,7 +127,10 @@ class FastCadController:
             # Move selection up once so the user starts from the previous row.
             pyautogui.press("up")
             if self.auto_enter_on_multiple_matches:
-                pyautogui.press("enter")
+                # Small delay to allow FastCAD to update the selection UI
+                # before sending the confirmation key.
+                time.sleep(0.02)
+                pyautogui.press("space")
             return (
                 f"Multiple matches for {self.pending_component}. "
                 "Select the correct item in FastCAD; ZOUT runs after the dialog closes."
