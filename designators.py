@@ -7,6 +7,12 @@ independently of the rest of the application.
 import re
 from typing import List
 
+# A designator or a range of them anywhere inside a longer token:
+# "SIDE OF C9" -> C9, "BOTTOM R1-R4" -> R1-R4.
+_INSIDE_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]+\d+[A-Z]*(?:\s*-\s*[A-Z]*\d+[A-Z]*)?)(?![A-Z0-9])"
+)
+
 
 def parse_text_lines(raw_text: str) -> List[str]:
     """Return stripped, non-empty lines from a block of raw text."""
@@ -18,31 +24,49 @@ def expand_designators(line: str) -> List[str]:
     return [comp for segment in expand_designator_segments(line) for comp in segment]
 
 
-def expand_designator_segments(line: str) -> List[List[str]]:
-    """Parse a placement line into comma-separated segments.
-
-    Each segment is a list of component designators.  Ranges like ``R1-R5``
-    are expanded; single tokens like ``C10`` are returned as-is.  Annotation
-    tokens beginning with ``SEE VIEW`` or ``FOR `` are skipped.
-
-    Returns:
-        A list of segments, where each segment is a list of designator strings.
-    """
+def _tokens(line: str) -> List[str]:
     text = line.upper().strip()
     text = text.replace("\u2013", "-").replace("\u2014", "-")  # normalise em/en dashes
     text = re.sub(r"\([^)]*\)", "", text)                      # remove parenthetical notes
     text = re.sub(r"(?<=[A-Z0-9])\.(?=[A-Z])", ",", text)     # treat separator dots as commas
     text = text.strip().rstrip(".")
+    return [tok.strip().rstrip(".") for tok in text.split(",") if tok.strip()]
 
+
+def expand_designator_segments(line: str) -> List[List[str]]:
+    """Parse a placement line into comma-separated segments.
+
+    Each segment is a list of component designators.  Ranges like ``R1-R5``
+    are expanded; single tokens like ``C10`` are returned as-is.  Annotation
+    tokens beginning with ``SEE VIEW`` or ``FOR `` are skipped.  A token
+    with words around its designator (``SIDE OF C9``) gives the designator.
+
+    Returns:
+        A list of segments, where each segment is a list of designator strings.
+    """
     segments: List[List[str]] = []
-    for token in (tok.strip() for tok in text.split(",") if tok.strip()):
+    for token in _tokens(line):
         if token.startswith("SEE VIEW") or token.startswith("FOR "):
             continue
         components = expand_designator_token(token)
+        if not components:
+            for found in _INSIDE_RE.findall(token):
+                components.extend(expand_designator_token(found))
         if components:
             segments.append(components)
 
     return segments
+
+
+def designator_share(line: str) -> float:
+    """How much of a line is designators (0..1), strictly: each comma
+    token must be one designator or one range. Used to tell a USAGE column
+    from a DESCRIPTION column, where words like STM6322 must not count."""
+    tokens = [t for t in _tokens(line)
+              if not (t.startswith("SEE VIEW") or t.startswith("FOR "))]
+    if not tokens:
+        return 0.0
+    return sum(1 for t in tokens if expand_designator_token(t)) / len(tokens)
 
 
 def expand_designator_token(token: str) -> List[str]:

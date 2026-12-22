@@ -1,8 +1,11 @@
 """app.py — FastCAD Component Reviewer — main application class.
 
-Reads description/placement lines from the two text panes, builds a flat
-sequence of component designators, and drives FastCAD (via FastCadController)
-to select and zoom to each component in turn.
+Reads the QTY / DESCRIPTION / TYPICAL MANUF / USAGE panes (pasted a column
+at a time, or all at once from a CF copy of the whole parts list - see
+partslist.py), builds a flat sequence of component designators, and drives
+FastCAD (via FastCadController) to select and zoom to each component in
+turn. While reviewing, a card over FastCAD (overlay.py) shows what is being
+looked for.
 
 Hotkeys:
     SPACE — advance to the next component
@@ -23,9 +26,11 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox
 
-from designators import expand_designator_segments, parse_text_lines
+from designators import expand_designator_segments
 from fastcad import FastCadController
 from models import PlacementGroup
+from overlay import ReviewPopup
+from partslist import after_colon, looks_like_cf_block, parse_cf_block
 
 
 def _parse_description(description: str) -> str:
@@ -100,6 +105,10 @@ class FastCadReviewerApp:
         self.w_hook = None
 
         self.fastcad = FastCadController(app_title=self.APP_TITLE)
+        self.popup = ReviewPopup(root)
+
+        # Reset twice clears the lists: the first press arms it.
+        self._clear_armed = False
 
         # Whether we've entered 'center mode' where the active row is kept
         # centered in the visible area while reviewing (until near the end).
@@ -155,7 +164,7 @@ class FastCadReviewerApp:
 
         tk.Label(
             frame,
-            text="v1.0",
+            text="v1.1",
             bg=self.APP_BG_COLOR,
             fg=self.MUTED_FG_COLOR,
             font=self.FONT_UI_BOLD,
@@ -191,8 +200,7 @@ class FastCadReviewerApp:
             controls,
             text="Reset",
             width=10,
-            command=self.reset_review,
-            state=tk.DISABLED,
+            command=self._on_reset_click,
             bg=self.RESET_BTN_COLOR,
             fg=self.BTN_TEXT_COLOR,
             activebackground=self.RESET_BTN_PRESS_COLOR,
@@ -204,6 +212,23 @@ class FastCadReviewerApp:
             font=self.FONT_UI_BOLD,
         )
         self.reset_btn.pack(side=tk.LEFT, padx=(8, 0), pady=(2, 0))
+
+        self.paste_btn = tk.Button(
+            controls,
+            text="Paste Parts List",
+            width=16,
+            command=self._paste_parts_list,
+            bg=self.RESET_BTN_COLOR,
+            fg=self.BTN_TEXT_COLOR,
+            activebackground=self.RESET_BTN_PRESS_COLOR,
+            activeforeground=self.BTN_TEXT_COLOR,
+            disabledforeground=self.DISABLED_FG_COLOR,
+            relief=tk.FLAT,
+            bd=0,
+            cursor="hand2",
+            font=self.FONT_UI_BOLD,
+        )
+        self.paste_btn.pack(side=tk.LEFT, padx=(8, 0), pady=(2, 0))
 
         # Auto-enter checkbox moved to Settings panel (kept as var/widget attributes)
 
@@ -294,6 +319,24 @@ class FastCadReviewerApp:
             cursor="hand2",
         )
         self.auto_enter_multiple_chk.pack(side=tk.LEFT, padx=(8, 0), pady=(4, 0), anchor="s")
+
+        self.popup_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            self.settings_frame,
+            text="Popup over FastCAD",
+            variable=self.popup_var,
+            command=self._on_popup_toggled,
+            bg=self.PANEL_ALT_BG_COLOR,
+            fg=self.FG_COLOR,
+            activebackground=self.PANEL_ALT_BG_COLOR,
+            activeforeground=self.FG_COLOR,
+            selectcolor=self.INPUT_BG_COLOR,
+            font=self.FONT_UI,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(12, 0), pady=(4, 0), anchor="s")
         # Keep FastCAD auto-enter flag in sync live so the user may toggle it
         # while a review is running.
         try:
@@ -403,6 +446,17 @@ class FastCadReviewerApp:
         )
         self.description_label.pack(fill=tk.X, pady=(4, 0))
 
+        self.manuf_var = tk.StringVar(value="")
+        self.manuf_label = tk.Label(
+            frame, textvariable=self.manuf_var,
+            font=("Consolas", 22, "bold"),
+            fg=self.BTN_TEXT_COLOR,
+            wraplength=980,
+            justify=tk.CENTER, anchor="center",
+            background=self.status_plain_bg,
+        )
+        self.manuf_label.pack(fill=tk.X, pady=(2, 0))
+
         self.status_var = tk.StringVar(value="Ready")
         tk.Label(
             frame,
@@ -412,157 +466,95 @@ class FastCadReviewerApp:
             font=self.FONT_UI,
         ).pack(anchor="w", pady=(6, 0))
 
+    # Column weights for QTY / DESCRIPTION / MANUF P/N / USAGE.
+    PANE_WEIGHTS = (2, 8, 6, 8)
+
     def _build_text_panes(self) -> None:
         container = tk.Frame(self.root, bg=self.APP_BG_COLOR)
         container.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
 
         tk.Label(
             container,
-            text="Copy QTY, DESCRIPTION, and USAGE columns from the PARTS LIST of the FastCAD drawing below:",
+            text="Select the whole PARTS LIST in FastCAD with CF, then press Paste Parts List "
+                 "(or Ctrl+V in any box). Columns can still be pasted one at a time.",
             anchor="w",
             bg=self.APP_BG_COLOR,
             fg=self.MUTED_FG_COLOR,
             font=self.FONT_SUBTITLE,
         ).pack(fill=tk.X, pady=(0, 6))
 
-        # Inner frame uses grid so we can assign column weights (10% / 45% / 45%).
         panes = tk.Frame(container, bg=self.APP_BG_COLOR)
         panes.pack(fill=tk.BOTH, expand=True)
         # Keep a reference so the resize handler can update column min-sizes.
         self.panes = panes
-        panes.columnconfigure(0, weight=2, minsize=0)  # QTY  — 10%
-        panes.columnconfigure(1, weight=9, minsize=0)  # DESC — 45%
-        panes.columnconfigure(2, weight=9, minsize=0)  # USAGE— 45%
+        for col, weight in enumerate(self.PANE_WEIGHTS):
+            panes.columnconfigure(col, weight=weight, minsize=0)
         panes.rowconfigure(0, weight=1)
         # Enforce proportional column sizes at small widths by recalculating
         # and applying pixel min-sizes when the panes frame is resized.
         panes.bind("<Configure>", self._on_panes_resize)
 
-        # --- QTY pane ---
-        qty_frame = tk.Frame(panes, bg=self.PANEL_ALT_BG_COLOR)
-        qty_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        qty_frame.rowconfigure(1, weight=1)
-        qty_frame.columnconfigure(0, weight=1)
-        tk.Label(
-            qty_frame,
-            text="QTY",
-            bg=self.PANEL_ALT_BG_COLOR,
-            fg=self.BTN_TEXT_COLOR,
-            font=self.FONT_UI_BOLD,
-        ).grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
-        self.qty_text = tk.Text(
-            qty_frame,
-            wrap=tk.NONE,
-            height=20,
-            bg=self.INPUT_BG_COLOR,
-            fg=self.FG_COLOR,
-            insertbackground=self.FG_COLOR,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=self.BORDER_COLOR,
-            highlightcolor=self.ACCENT_COLOR,
-            selectbackground=self.SELECT_BG_COLOR,
-            font=("Consolas", 11),
-            padx=8,
-            pady=8,
-        )
-        self.qty_text.grid(row=1, column=0, sticky="nsew")
-        self.qty_text.tag_configure("current_line", background=self.ROW_HIGHLIGHT_COLOR)
-        self.qty_text.tag_configure("qty_mismatch", background=self.MISMATCH_BG_COLOR, foreground=self.FG_COLOR)
-        try:
-            # Ensure mismatch background takes visual precedence over current line tag.
-            self.qty_text.tag_raise("qty_mismatch", "current_line")
-        except Exception:
-            pass
-
-        # --- DESCRIPTION pane ---
-        desc_frame = tk.Frame(panes, bg=self.PANEL_ALT_BG_COLOR)
-        desc_frame.grid(row=0, column=1, sticky="nsew", padx=(0, 6))
-        desc_frame.rowconfigure(1, weight=1)
-        desc_frame.columnconfigure(0, weight=1)
-        tk.Label(
-            desc_frame,
-            text="DESCRIPTION",
-            bg=self.PANEL_ALT_BG_COLOR,
-            fg=self.BTN_TEXT_COLOR,
-            font=self.FONT_UI_BOLD,
-        ).grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
-        self.desc_text = tk.Text(
-            desc_frame,
-            wrap=tk.NONE,
-            height=20,
-            bg=self.INPUT_BG_COLOR,
-            fg=self.FG_COLOR,
-            insertbackground=self.FG_COLOR,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=self.BORDER_COLOR,
-            highlightcolor=self.ACCENT_COLOR,
-            selectbackground=self.SELECT_BG_COLOR,
-            font=("Consolas", 11),
-            padx=8,
-            pady=8,
-        )
-        self.desc_text.grid(row=1, column=0, sticky="nsew")
-        self.desc_text.tag_configure("current_line", background=self.ROW_HIGHLIGHT_COLOR)
-        self.desc_text.tag_configure("qty_mismatch", background=self.MISMATCH_BG_COLOR, foreground=self.FG_COLOR)
-        try:
-            self.desc_text.tag_raise("qty_mismatch", "current_line")
-        except Exception:
-            pass
-
-        # --- USAGE pane ---
-        usage_frame = tk.Frame(panes, bg=self.PANEL_ALT_BG_COLOR)
-        usage_frame.grid(row=0, column=2, sticky="nsew")
-        usage_frame.rowconfigure(1, weight=1)
-        usage_frame.columnconfigure(0, weight=1)
-        tk.Label(
-            usage_frame,
-            text="USAGE",
-            bg=self.PANEL_ALT_BG_COLOR,
-            fg=self.BTN_TEXT_COLOR,
-            font=self.FONT_UI_BOLD,
-        ).grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
-        self.place_text = tk.Text(
-            usage_frame,
-            wrap=tk.NONE,
-            height=20,
-            bg=self.INPUT_BG_COLOR,
-            fg=self.FG_COLOR,
-            insertbackground=self.FG_COLOR,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=self.BORDER_COLOR,
-            highlightcolor=self.ACCENT_COLOR,
-            selectbackground=self.SELECT_BG_COLOR,
-            font=("Consolas", 11),
-            padx=8,
-            pady=8,
-        )
-        self.place_text.grid(row=1, column=0, sticky="nsew")
-        self.place_text.tag_configure("current_line", background=self.ROW_HIGHLIGHT_COLOR)
-        self.place_text.tag_configure("qty_mismatch", background=self.MISMATCH_BG_COLOR, foreground=self.FG_COLOR)
-        try:
-            self.place_text.tag_raise("qty_mismatch", "current_line")
-        except Exception:
-            pass
+        self.qty_text = self._make_pane(panes, 0, "QTY")
+        self.desc_text = self._make_pane(panes, 1, "DESCRIPTION")
+        self.manuf_text = self._make_pane(panes, 2, "TYPICAL MANUF P/N")
+        self.place_text = self._make_pane(panes, 3, "USAGE", last=True)
+        self.text_panes = (self.qty_text, self.desc_text, self.manuf_text, self.place_text)
 
         bold_font = tkfont.Font(font=self.place_text.cget("font")).copy()
         bold_font.configure(weight="bold")
         self.place_text.tag_configure("current_component", font=bold_font)
 
         self._bind_synchronized_scroll()
+        for text in self.text_panes:
+            text.bind("<<Paste>>", self._on_pane_paste)
+
+    def _make_pane(self, parent: tk.Frame, column: int, title: str, last: bool = False) -> tk.Text:
+        frame = tk.Frame(parent, bg=self.PANEL_ALT_BG_COLOR)
+        frame.grid(row=0, column=column, sticky="nsew", padx=(0, 0 if last else 6))
+        frame.rowconfigure(1, weight=1)
+        frame.columnconfigure(0, weight=1)
+        tk.Label(
+            frame,
+            text=title,
+            bg=self.PANEL_ALT_BG_COLOR,
+            fg=self.BTN_TEXT_COLOR,
+            font=self.FONT_UI_BOLD,
+        ).grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
+        text = tk.Text(
+            frame,
+            wrap=tk.NONE,
+            height=20,
+            bg=self.INPUT_BG_COLOR,
+            fg=self.FG_COLOR,
+            insertbackground=self.FG_COLOR,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=self.BORDER_COLOR,
+            highlightcolor=self.ACCENT_COLOR,
+            selectbackground=self.SELECT_BG_COLOR,
+            font=("Consolas", 11),
+            padx=8,
+            pady=8,
+        )
+        text.grid(row=1, column=0, sticky="nsew")
+        text.tag_configure("current_line", background=self.ROW_HIGHLIGHT_COLOR)
+        text.tag_configure("qty_mismatch", background=self.MISMATCH_BG_COLOR, foreground=self.FG_COLOR)
+        try:
+            # Ensure mismatch background takes visual precedence over current line tag.
+            text.tag_raise("qty_mismatch", "current_line")
+        except Exception:
+            pass
+        return text
 
     def _bind_synchronized_scroll(self) -> None:
-        """Keep all three text panes scrolled to the same vertical position."""
-        self.syncing_scroll = False
-        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.qty_text.bind(event, self._on_scroll)
-            self.desc_text.bind(event, self._on_scroll)
-            self.place_text.bind(event, self._on_scroll)
+        """The wheel over ANY pane scrolls all of them together."""
+        for text in self.text_panes:
+            for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                text.bind(event, self._on_scroll)
 
     def _on_panes_resize(self, event: tk.Event) -> None:
-        """Recalculate and enforce column min-sizes so QTY stays ~10% at all widths.
+        """Recalculate and enforce column min-sizes so the columns keep their
+        proportions at all widths.
 
         Tk grid weight allocation can cause very narrow columns at small overall
         sizes. To keep relative sizing stable we compute target pixel widths and
@@ -571,34 +563,110 @@ class FastCadReviewerApp:
         """
         try:
             total_w = max(event.width, 1)
-            # Desired proportions: 2 / 9 / 9 => total 20
-            total_weight = 2 + 9 + 9
-            w0 = int(round(total_w * 2 / total_weight))
-            w1 = int(round(total_w * 9 / total_weight))
-            w2 = total_w - (w0 + w1)
-            # Apply minimum sizes to preserve proportions when the window is small.
-            self.panes.columnconfigure(0, minsize=w0)
-            self.panes.columnconfigure(1, minsize=w1)
-            self.panes.columnconfigure(2, minsize=w2)
+            total_weight = sum(self.PANE_WEIGHTS)
+            used = 0
+            for col, weight in enumerate(self.PANE_WEIGHTS):
+                if col == len(self.PANE_WEIGHTS) - 1:
+                    w = total_w - used
+                else:
+                    w = int(round(total_w * weight / total_weight))
+                used += w
+                self.panes.columnconfigure(col, minsize=w)
         except Exception:
             # Guard against unexpected widget state during teardown.
             pass
 
-    def _on_scroll(self, _event: tk.Event) -> None:
-        """Sync all panes after any one scrolls."""
-        if self.syncing_scroll:
-            return
-        self.syncing_scroll = True
+    def _on_scroll(self, event: tk.Event) -> str:
+        """Scroll the pane under the mouse, then line the others up with it.
+
+        Tk scrolls only the widget the wheel is over; the others used to be
+        put back to wherever DESCRIPTION was, so only DESCRIPTION scrolled.
+        """
+        if getattr(event, "num", None) == 4:
+            units = -4
+        elif getattr(event, "num", None) == 5:
+            units = 4
+        else:
+            units = -int(event.delta / 120) * 4 if event.delta else 0
+        if units:
+            event.widget.yview_scroll(units, "units")
+            self._sync_panes_to(event.widget)
+        return "break"
+
+    def _sync_panes_to(self, ref: tk.Text) -> None:
+        """Every pane shows the same top line as `ref`."""
         try:
-            # Read the scroll position of whichever pane just moved
-            # by asking the event widget indirectly via after().
-            def _sync():
-                pos = self.desc_text.yview()[0]
-                self.qty_text.yview_moveto(pos)
-                self.place_text.yview_moveto(pos)
-            self.root.after(5, _sync)
-        finally:
-            self.syncing_scroll = False
+            top = int(ref.index("@0,0").split(".")[0])
+        except Exception:
+            return
+        for text in self.text_panes:
+            if text is not ref:
+                try:
+                    text.yview(f"{top}.0")
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Pasting a whole parts list (CF)
+    # ------------------------------------------------------------------
+
+    def _on_pane_paste(self, _event: tk.Event) -> Optional[str]:
+        """Ctrl+V in any pane: a CF block (tabs) fills every pane at once;
+        anything else pastes as usual into that pane."""
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            return None
+        if not looks_like_cf_block(text):
+            return None
+        self._load_parts_list(text)
+        return "break"
+
+    def _paste_parts_list(self) -> None:
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not text.strip():
+            messagebox.showerror(
+                "Nothing to paste",
+                "The clipboard is empty. In FastCAD type CF, box the whole PARTS LIST, "
+                "right-click Do It, then press Paste Parts List.")
+            return
+        self._load_parts_list(text)
+
+    def _load_parts_list(self, text: str) -> None:
+        if self.running:
+            self.status_var.set("Stop the review before pasting a new parts list.")
+            return
+        parts = parse_cf_block(text)
+        if not parts.rows:
+            messagebox.showerror(
+                "No parts list",
+                "Could not find a parts list in the clipboard.\n\n"
+                + "\n".join(parts.warnings)
+                + "\n\nIn FastCAD type CF, box the whole PARTS LIST (headings "
+                  "and all), right-click Do It, then paste again.")
+            return
+
+        self.reset_review("Parts list pasted")
+        columns = (
+            (self.qty_text, [r.qty for r in parts.rows]),
+            (self.desc_text, [r.desc for r in parts.rows]),
+            (self.manuf_text, [r.manuf for r in parts.rows]),
+            (self.place_text, [r.usage for r in parts.rows]),
+        )
+        for widget, values in columns:
+            widget.config(state=tk.NORMAL)
+            widget.delete("1.0", tk.END)
+            widget.insert("1.0", "\n".join(values))
+            widget.yview_moveto(0)
+
+        to_review = sum(1 for r in parts.rows if expand_designator_segments(r.usage))
+        msg = f"Pasted {len(parts.rows)} parts list rows ({to_review} with a usage to review)."
+        if parts.warnings:
+            msg += "  " + "  ".join(parts.warnings)
+        self.status_var.set(msg)
 
     # ------------------------------------------------------------------
     # Hotkey management
@@ -726,9 +794,19 @@ class FastCadReviewerApp:
 
         self._begin_fresh_review()
 
+    @staticmethod
+    def _pane_lines(text: tk.Text) -> List[str]:
+        """Every line of a pane, blank ones too, so line N of every pane is
+        the same parts-list row (trailing blank lines dropped)."""
+        lines = [ln.strip() for ln in text.get("1.0", "end-1c").split("\n")]
+        while lines and not lines[-1]:
+            lines.pop()
+        return lines
+
     def _begin_fresh_review(self) -> None:
-        descriptions = parse_text_lines(self.desc_text.get("1.0", tk.END))
-        placements = parse_text_lines(self.place_text.get("1.0", tk.END))
+        descriptions = self._pane_lines(self.desc_text)
+        manufs = self._pane_lines(self.manuf_text)
+        placements = self._pane_lines(self.place_text)
 
         if not descriptions:
             messagebox.showerror("Missing input", "Please paste at least one description line.")
@@ -737,14 +815,13 @@ class FastCadReviewerApp:
             messagebox.showerror("Missing input", "Please paste at least one placement line.")
             return
 
-        pair_count = min(len(descriptions), len(placements))
         if len(descriptions) != len(placements):
             self.status_var.set(
                 f"Warning: {len(descriptions)} description lines vs {len(placements)} "
-                f"placement lines. Using first {pair_count} pairs."
+                f"usage lines - check the rows line up."
             )
 
-        groups, group_segments = self._build_groups(descriptions, placements, pair_count)
+        groups, group_segments = self._build_groups(descriptions, placements, manufs)
         if not groups:
             messagebox.showerror("No components", "No valid components were found in placement lines.")
             return
@@ -763,6 +840,7 @@ class FastCadReviewerApp:
         self.sequence_segment_ids = segment_ids
         self.current_index = 0
         self.paused = False
+        self._clear_armed = False
         self.fastcad.auto_enter_on_multiple_matches = bool(self.auto_enter_multiple_var.get())
         self._set_running(True)
         self._highlight_qty_mismatches()
@@ -788,6 +866,19 @@ class FastCadReviewerApp:
         self._center_mode = False
         self._update_status_labels()
         self.status_var.set(reason)
+        self._clear_armed = False
+
+    def _on_reset_click(self) -> None:
+        """Reset once = start the review over (the lists stay). Reset again
+        = clear the lists too, ready for a new parts list."""
+        if self._clear_armed:
+            self.reset_review("Cleared - paste a new parts list.")
+            for text in self.text_panes:
+                text.config(state=tk.NORMAL)
+                text.delete("1.0", tk.END)
+            return
+        self.reset_review("Reset. Press Reset again to clear the lists.")
+        self._clear_armed = True
 
     def resume_review(self, trigger: str) -> None:
         """Resume review from the preserved position."""
@@ -808,9 +899,9 @@ class FastCadReviewerApp:
         # Lock editable text panes while running, but keep settings editable
         # so the user may tweak behavior without stopping the review.
         text_state = tk.DISABLED if running else tk.NORMAL
-        self.qty_text.config(state=text_state)
-        self.desc_text.config(state=text_state)
-        self.place_text.config(state=text_state)
+        for text in self.text_panes:
+            text.config(state=text_state)
+        self.paste_btn.config(state=tk.DISABLED if running else tk.NORMAL)
         # Keep entries and the auto-enter checkbox enabled at all times.
         try:
             self.window_entry.config(state=tk.NORMAL)
@@ -823,11 +914,10 @@ class FastCadReviewerApp:
         if running:
             self._enable_running_hotkeys()
             self.start_btn.config(text="Stop (Esc)")
-            self.reset_btn.config(state=tk.NORMAL)
         else:
             self._disable_running_hotkeys()
             self.start_btn.config(text="Start")
-            self.reset_btn.config(state=tk.NORMAL if self.sequence else tk.DISABLED)
+            self.popup.hide()
 
     # ------------------------------------------------------------------
     # Navigation
@@ -938,15 +1028,21 @@ class FastCadReviewerApp:
     def _build_groups(
         descriptions: List[str],
         placements: List[str],
-        pair_count: int,
+        manufs: Optional[List[str]] = None,
     ) -> Tuple[List[PlacementGroup], List[List[List[str]]]]:
+        """One group per row with a usage. Row i of every pane is the same
+        part, blank lines included, so a row with no usage (a PCB, a
+        bracket) is skipped without pulling the later rows up."""
+        manufs = manufs or []
         groups: List[PlacementGroup] = []
         group_segments: List[List[List[str]]] = []
-        for i in range(pair_count):
-            segments = expand_designator_segments(placements[i])
+        for i, usage in enumerate(placements):
+            segments = expand_designator_segments(usage)
             components = [c for seg in segments for c in seg]
             if components:
-                groups.append(PlacementGroup(descriptions[i], components, i))
+                desc = descriptions[i] if i < len(descriptions) else ""
+                manuf = manufs[i] if i < len(manufs) else ""
+                groups.append(PlacementGroup(desc, components, i, manuf))
                 group_segments.append(segments)
         return groups, group_segments
 
@@ -983,7 +1079,7 @@ class FastCadReviewerApp:
         )
 
     def _clear_qty_mismatch_highlights(self) -> None:
-        for text in (self.qty_text, self.desc_text, self.place_text):
+        for text in self.text_panes:
             text.tag_remove("qty_mismatch", "1.0", tk.END)
 
     def _highlight_qty_mismatches(self) -> None:
@@ -1010,9 +1106,8 @@ class FastCadReviewerApp:
                 line_no = row + 1
                 start = f"{line_no}.0"
                 end = f"{line_no}.end+1c"
-                self.qty_text.tag_add("qty_mismatch", start, end)
-                self.desc_text.tag_add("qty_mismatch", start, end)
-                self.place_text.tag_add("qty_mismatch", start, end)
+                for text in self.text_panes:
+                    text.tag_add("qty_mismatch", start, end)
 
     @staticmethod
     def _is_widget_enabled(widget: tk.Widget) -> bool:
@@ -1090,6 +1185,8 @@ class FastCadReviewerApp:
             self.total_var.set("")
             self.component_var.set("")
             self.description_var.set("")
+            self.manuf_var.set("")
+            self.popup.hide()
             self._set_status_highlight(False)
             self._set_qty_mismatch_highlight(False)
             self._clear_highlights()
@@ -1133,13 +1230,37 @@ class FastCadReviewerApp:
         self._set_status_highlight(True)
         self._set_qty_mismatch_highlight(mismatch)
         self.component_var.set(comp)
-        self.description_var.set(_parse_description(group.description))
+        description = _parse_description(group.description)
+        manuf = after_colon(group.manuf)
+        self.description_var.set(description)
+        self.manuf_var.set(manuf)
         self._highlight_line(group.source_line_index, comp)
+        self._show_popup(comp, within_pos, group_total, description, manuf, mismatch)
+
+    def _show_popup(self, comp: str, within: int, of: int, description: str,
+                    manuf: str, mismatch: bool) -> None:
+        """The card over FastCAD - only while reviewing, and only if wanted."""
+        if not (self.running and self.popup_var.get()):
+            self.popup.hide()
+            return
+        try:
+            rect = self.fastcad.window_rect(self.window_hint_var.get().strip())
+            self.popup.show(rect, comp, within, of, self.current_index + 1,
+                            len(self.sequence), description, manuf, mismatch)
+        except tk.TclError:
+            pass
+
+    def _on_popup_toggled(self) -> None:
+        if self.popup_var.get():
+            self._update_status_labels()
+        else:
+            self.popup.hide()
 
     def _set_status_highlight(self, enabled: bool) -> None:
         bg = self.STATUS_HIGHLIGHT_COLOR if enabled else self.status_plain_bg
         self.component_label.config(background=bg)
         self.description_label.config(background=bg)
+        self.manuf_label.config(background=bg)
 
     MISMATCH_BG_COLOR = "#8B0000"  # dark red — visible but not garish
 
@@ -1175,9 +1296,8 @@ class FastCadReviewerApp:
             pass
 
     def _clear_highlights(self) -> None:
-        self.qty_text.tag_remove("current_line", "1.0", tk.END)
-        self.desc_text.tag_remove("current_line", "1.0", tk.END)
-        self.place_text.tag_remove("current_line", "1.0", tk.END)
+        for text in self.text_panes:
+            text.tag_remove("current_line", "1.0", tk.END)
         self.place_text.tag_remove("current_component", "1.0", tk.END)
 
     def _highlight_line(self, source_line_index: int, current_component: str) -> None:
@@ -1187,9 +1307,8 @@ class FastCadReviewerApp:
         start = f"{line_no}.0"
         end = f"{line_no}.end+1c"
 
-        self.qty_text.tag_add("current_line", start, end)
-        self.desc_text.tag_add("current_line", start, end)
-        self.place_text.tag_add("current_line", start, end)
+        for text in self.text_panes:
+            text.tag_add("current_line", start, end)
 
         line_text = self.place_text.get(start, f"{line_no}.end")
         match = re.search(
@@ -1252,21 +1371,13 @@ class FastCadReviewerApp:
                 delta = int(desired_top - top_line)
                 if delta != 0:
                     ref.yview_scroll(delta, "units")
-                # Now get the canonical fraction and apply to all panes.
-                frac = ref.yview()[0]
-                for text in (self.qty_text, self.desc_text, self.place_text):
-                    try:
-                        text.yview_moveto(frac)
-                    except Exception:
-                        pass
             else:
-                for text in (self.qty_text, self.desc_text, self.place_text):
-                    try:
-                        text.see(start)
-                    except Exception:
-                        pass
+                ref.see(start)
+            # The other panes show the same top line (by line, not by
+            # fraction: a pane with fewer lines would drift).
+            self._sync_panes_to(ref)
         except Exception:
-            for text in (self.qty_text, self.desc_text, self.place_text):
+            for text in self.text_panes:
                 try:
                     text.see(start)
                 except Exception:
@@ -1282,4 +1393,5 @@ class FastCadReviewerApp:
             keyboard.unhook_all()
         except Exception:
             pass
+        self.popup.destroy()
         self.root.destroy()

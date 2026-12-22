@@ -11,8 +11,10 @@ class PlacementGroup:
         components:        All expanded designator strings for this row.
         source_line_index: 0-based index of the originating text-pane line,
                            used for highlight and scroll-to operations.
+        manuf:             The TYPICAL MANUF & P/N on that row ("" if none).
     """
 
     description: str
     components: List[str]
     source_line_index: int
+    manuf: str = ""

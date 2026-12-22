@@ -18,9 +18,20 @@ A lightweight Windows helper app to review placement designators in FastCAD.
 
 ## What it does
 
-- Lets you paste description lines and placement-designator lines.
-- Expands designator ranges such as `C65-C128` into individual components.
-- Shows current review progress (`current/total`), current component, and current description.
+- Takes the whole PARTS LIST at once: in FastCAD type `CF`, box the parts
+  list (headings and all), right-click Do It, then press **Paste Parts List**
+  (or Ctrl+V in any box). QTY, DESCRIPTION, TYPICAL MANUF P/N and USAGE fill
+  in together (`partslist.py` sorts CF's columns out by what is in them).
+  Columns can still be pasted one at a time.
+- Expands designator ranges such as `C65-C128` into individual components;
+  words around a designator are ignored (`SIDE OF C9` counts C9).
+- Shows current review progress (`current/total`), current component, its
+  description and its manufacturer P/N (the part after the colon:
+  `Murata Electronics: GRM21BR60J107ME15L` shows `GRM21BR60J107ME15L`).
+- While reviewing, a small card sits over the upper left of FastCAD with the
+  same: designator, `2 / 4`, description, manufacturer P/N. It never takes
+  the focus. Turn it off under Settings → *Popup over FastCAD*.
+- The mouse wheel over any of the four boxes scrolls them all together.
 - Lets you configure the zoom value sent after `ZOUT` (default `2.5`).
 - Global controls while running:
   - `Space`: next component
@@ -29,7 +40,8 @@ A lightweight Windows helper app to review placement designators in FastCAD.
   - `Esc`: stop and preserve your place
 - The `Start` button becomes `Stop (Esc)` while reviewing.
 - Pressing `Stop (Esc)` preserves the current review state so `Start` can resume.
-- Press `Reset` to clear the saved review state and start over.
+- Press `Reset` to clear the saved review state and start over; press it
+  again to clear the lists too, ready for a new parts list.
 - On each move, it activates the FastCAD window and sends:
   - `Esc`
   - `ztext`
@@ -80,10 +92,18 @@ Output:
 
 ## Input format
 
-- Paste one description per line in the left box.
-- Paste one matching designator line per line in the right box.
-- The app pairs line 1 with line 1, line 2 with line 2, and so on.
-- If counts differ, it uses the shortest matching pair count.
+- Line N of every box is row N of the parts list, blank lines included - a
+  row with no usage (a PCB, `SEE VIEW.`) is skipped, not shifted.
+- A CF paste of the whole list fills all four boxes. CF copies one column
+  per text entity, so a heading can land either side of its column; the
+  columns are recognised by content (numbers, `12345-...` part numbers,
+  designators, text) with the headings giving the order.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests
+```
 
 ## Notes
 

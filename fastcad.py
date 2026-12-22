@@ -6,7 +6,7 @@ so it can be exercised or replaced independently.
 """
 
 import time
-from typing import Optional
+from typing import Optional, Tuple
 
 import pyautogui
 import pygetwindow as gw
@@ -170,6 +170,37 @@ class FastCadController:
     def focus_window(self, hint: str) -> bool:
         """Find and activate the best-matching FastCAD window.
 
+        Returns True if a window was activated.
+        """
+        self.last_target_title = ""
+        target = self.find_window(hint)
+        if target is None:
+            return False
+
+        try:
+            if target.isMinimized:
+                target.restore()
+            target.activate()
+            self.last_target_title = target.title.strip()
+            return True
+        except Exception:
+            return False
+
+    def window_rect(self, hint: str) -> Optional[Tuple[int, int, int, int]]:
+        """(left, top, width, height) of the FastCAD window, or None."""
+        target = self.find_window(hint)
+        if target is None:
+            return None
+        try:
+            if target.isMinimized or target.width <= 0:
+                return None
+            return (target.left, target.top, target.width, target.height)
+        except Exception:
+            return None
+
+    def find_window(self, hint: str):
+        """The best-matching FastCAD window, or None.
+
         Scores candidate windows by how well their title matches ``hint``:
           - Exact match:       +100
           - Starts with hint:  +60
@@ -177,15 +208,13 @@ class FastCadController:
           - Contains 'fastcad': +20 bonus
 
         Excludes the reviewer window itself and obvious Python host windows.
-        Returns True if a window was activated.
         """
         hint_lower = hint.lower().strip() if hint else ""
-        self.last_target_title = ""
 
         try:
             windows = [w for w in gw.getAllWindows() if w.title and w.title.strip()]
         except Exception:
-            return False
+            return None
 
         app_title_lower = self.app_title.lower()
         best_score = -10_000
@@ -217,17 +246,7 @@ class FastCadController:
                 best_score = score
                 target = win
 
-        if target is None:
-            return False
-
-        try:
-            if target.isMinimized:
-                target.restore()
-            target.activate()
-            self.last_target_title = target.title.strip()
-            return True
-        except Exception:
-            return False
+        return target
 
     # ------------------------------------------------------------------
     # Private helpers
